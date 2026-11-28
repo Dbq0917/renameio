@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // Default permissions for created files
@@ -43,6 +44,9 @@ func openTempFile(dir, name string, perm os.FileMode) (*os.File, error) {
 
 		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 		if !os.IsExist(err) {
+			if err == nil {
+				lockTempFile(f)
+			}
 			return f, err
 		}
 
@@ -70,6 +74,9 @@ func openTempFileRoot(root *os.Root, name string, perm os.FileMode) (string, *os
 
 		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 		if !os.IsExist(err) {
+			if err == nil {
+				lockTempFile(f)
+			}
 			return name, f, err
 		}
 
@@ -290,10 +297,15 @@ func NewPendingFile(path string, opts ...Option) (*PendingFile, error) {
 	var f *os.File
 	var err error
 	var tmpname string
+	prefix := "." + filepath.Base(cfg.path)
+	now := time.Now()
 	if cfg.root != nil {
-		tmpname, f, err = openTempFileRoot(cfg.root, "."+filepath.Base(cfg.path), cfg.createPerm)
+		cleanupOrphanedTempFiles(cfg.root, cfg.root.Name(), prefix, now)
+		tmpname, f, err = openTempFileRoot(cfg.root, prefix, cfg.createPerm)
 	} else {
-		f, err = openTempFile(tempDir(cfg.dir, cfg.path), "."+filepath.Base(cfg.path), cfg.createPerm)
+		dir := tempDir(cfg.dir, cfg.path)
+		cleanupOrphanedTempFiles(nil, dir, prefix, now)
+		f, err = openTempFile(dir, prefix, cfg.createPerm)
 	}
 	if err != nil {
 		return nil, err

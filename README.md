@@ -43,6 +43,15 @@ correct sequence of operations hard to identify:
 This package attempts to get all of these details right, provides an intuitive,
 yet flexible API and caters to use-cases where high performance is required.
 
+## Temporary file cleanup
+
+Before creating a temporary file, `renameio` opportunistically removes stale
+temporary files for the same destination. A file is considered stale only if it
+is at least one hour old and its writer lock can be acquired. Active writers
+hold this lock for the lifetime of the temporary file, so concurrent writes are
+not affected. Each temporary directory is scanned at most once per hour, which
+keeps cleanup inexpensive for directories containing many files.
+
 ## Major changes in v2
 
 With major version renameio/v2, `renameio.WriteFile` changes the way that
