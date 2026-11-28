@@ -17,14 +17,22 @@
 package renameio
 
 import (
+	"errors"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // Default permissions for created files
 const defaultPerm os.FileMode = 0o600
+
+// maxSymlinkDepth is the maximum number of symbolic links followed while
+// resolving a destination path.
+const maxSymlinkDepth = 255
+
+var errTooManySymlinks = errors.New("too many levels of symbolic links")
 
 // nextrandom is a function generating a random number.
 var nextrandom = rand.Int64
@@ -132,6 +140,94 @@ func tempDir(dir, dest string) string {
 	}
 	cleanup = false // testsrc no longer exists
 	return tmpdir
+}
+
+// resolveDestination follows symbolic links starting at path and returns the
+// final path which a rename would need to replace. Unlike filepath.EvalSymlinks,
+// it also resolves dangling symbolic links: the returned path may not exist yet.
+func resolveDestination(path string, root *os.Root) (string, bool, error) {
+	var lstat func(string) (os.FileInfo, error)
+	var readlink func(string) (string, error)
+	if root != nil {
+		lstat = root.Lstat
+		readlink = root.Readlink
+	} else {
+		lstat = os.Lstat
+		readlink = os.Readlink
+	}
+
+	resolved, pending := splitPath(path)
+	followed := false
+	for links := 0; len(pending) > 0; {
+		component := pending[0]
+		pending = pending[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Join(resolved, component)
+			continue
+		}
+
+		next := filepath.Join(resolved, component)
+		fi, err := lstat(next)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return "", false, err
+			}
+			for _, remaining := range pending {
+				next = filepath.Join(next, remaining)
+			}
+			return next, followed, nil
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+
+		if links++; links > maxSymlinkDepth {
+			return "", false, &os.PathError{
+				Op:   "readlink",
+				Path: next,
+				Err:  errTooManySymlinks,
+			}
+		}
+		followed = true
+		target, err := readlink(next)
+		if err != nil {
+			return "", false, err
+		}
+		if root != nil && filepath.IsAbs(target) {
+			return "", false, &os.PathError{
+				Op:   "readlink",
+				Path: next,
+				Err:  errors.New("symbolic link target escapes root"),
+			}
+		}
+
+		var targetPath string
+		if filepath.IsAbs(target) {
+			targetPath = target
+		} else {
+			targetPath = filepath.Join(filepath.Dir(next), target)
+		}
+		base, targetComponents := splitPath(targetPath)
+		resolved = base
+		pending = append(targetComponents, pending...)
+	}
+	return resolved, followed, nil
+}
+
+// splitPath returns the base directory and the components of path. The
+// components are resolved one at a time so that a symlink's relative target is
+// interpreted relative to the symlink's real parent directory.
+func splitPath(path string) (string, []string) {
+	base := "."
+	if filepath.IsAbs(path) {
+		base = string(filepath.Separator)
+		path = strings.TrimPrefix(path, base)
+	}
+	return base, strings.Split(path, string(filepath.Separator))
 }
 
 // PendingFile is a pending temporary file, waiting to replace the destination
@@ -252,6 +348,10 @@ type config struct {
 // The file's permissions will be (0600 & ^umask). Use WithPermissions,
 // IgnoreUmask, WithStaticPermissions and WithExistingPermissions to control
 // them.
+//
+// If path is a symbolic link, the file it points to is replaced and the link
+// is left intact. In that case the temporary file is created in the target's
+// directory, ensuring that the rename stays within the same file system.
 func NewPendingFile(path string, opts ...Option) (*PendingFile, error) {
 	cfg := config{
 		path:       path,
@@ -266,13 +366,19 @@ func NewPendingFile(path string, opts ...Option) (*PendingFile, error) {
 		cfg.chmod = &cfg.createPerm
 	}
 
+	resolved, followed, err := resolveDestination(cfg.path, cfg.root)
+	if err != nil {
+		return nil, err
+	}
+	cfg.path = resolved
+
 	if cfg.attemptPermCopy {
 		var existing os.FileInfo
 		var err error
 		if cfg.root != nil {
-			existing, err = cfg.root.Lstat(cfg.path)
+			existing, err = cfg.root.Stat(cfg.path)
 		} else {
-			existing, err = os.Lstat(cfg.path)
+			existing, err = os.Stat(cfg.path)
 		}
 		// Try to determine permissions from an existing file.
 		if err == nil && existing.Mode().IsRegular() {
@@ -288,12 +394,18 @@ func NewPendingFile(path string, opts ...Option) (*PendingFile, error) {
 	}
 
 	var f *os.File
-	var err error
 	var tmpname string
+	prefix := "." + filepath.Base(cfg.path)
 	if cfg.root != nil {
-		tmpname, f, err = openTempFileRoot(cfg.root, "."+filepath.Base(cfg.path), cfg.createPerm)
+		tmpname, f, err = openTempFileRoot(cfg.root, filepath.Join(filepath.Dir(cfg.path), prefix), cfg.createPerm)
 	} else {
-		f, err = openTempFile(tempDir(cfg.dir, cfg.path), "."+filepath.Base(cfg.path), cfg.createPerm)
+		dir := cfg.dir
+		if followed {
+			// The temporary file must be on the same file system as the
+			// resolved destination for the rename to stay atomic.
+			dir = filepath.Dir(cfg.path)
+		}
+		f, err = openTempFile(tempDir(dir, cfg.path), prefix, cfg.createPerm)
 	}
 	if err != nil {
 		return nil, err

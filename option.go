@@ -32,7 +32,9 @@ func (fn optionFunc) apply(cfg *config) {
 
 // WithTempDir configures the directory to use for temporary, uncommitted
 // files. Suitable for using a cached directory from
-// TempDir(filepath.Base(path)).
+// TempDir(filepath.Base(path)). When the destination is a symbolic link, the
+// temporary file is instead created in the target's directory to keep the
+// replacement atomic.
 func WithTempDir(dir string) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.dir = dir
@@ -70,7 +72,8 @@ func WithStaticPermissions(perm os.FileMode) Option {
 // WithExistingPermissions configures the file creation to try to use the
 // permissions from an already existing target file. If the target file doesn't
 // exist yet or is not a regular file the default permissions are used unless
-// overridden using WithPermissions or WithStaticPermissions.
+// overridden using WithPermissions or WithStaticPermissions. Symbolic links
+// are followed when looking for the existing target file.
 func WithExistingPermissions() Option {
 	return optionFunc(func(c *config) {
 		c.attemptPermCopy = true

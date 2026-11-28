@@ -19,7 +19,8 @@ package renameio
 import "os"
 
 // WriteFile mirrors os.WriteFile, replacing an existing file with the same
-// name atomically.
+// name atomically. If filename is a symbolic link, the file it points to is
+// replaced and the symbolic link is left intact.
 func WriteFile(filename string, data []byte, perm os.FileMode, opts ...Option) error {
 	opts = append([]Option{
 		WithPermissions(perm),
